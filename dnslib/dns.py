@@ -772,6 +772,69 @@ class EDNSOption(object):
         self.code = code
         self.data = data
 
+    @classmethod
+    def parse_options(cls,buffer,length):
+        """
+            Parse the EDNS(0) option area of an OPT RR from ``buffer``.
+
+            The option area is exactly ``length`` bytes (the OPT RR
+            RDLENGTH) so parsing is confined to the OPT record itself and
+            can never read into the following resource records.  The bytes
+            are decoded as a sequence of options (4 byte code/length header
+            followed by the declared option data):
+
+            * every legal option is returned in wire order, including
+              zero-length options;
+            * options with the same code are kept as separate entries
+              (duplicates are not merged);
+            * a truncated option header/data or any leftover bytes that do
+              not form a complete option raise DNSError.
+
+            >>> area = bytes.fromhex(
+            ...     "00030003616263"      # code=3 (NSID), len=3, data=abc
+            ...     "000800020405"        # code=8 (ECS), len=2, data=0405
+            ...     "000800020607"        # duplicate code=8 - kept separately
+            ...     "000a0000")           # code=10, len=0 - legal empty option
+            >>> [(o.code,binascii.hexlify(o.data).decode())
+            ...  for o in EDNSOption.parse_options(Buffer(area),len(area))]
+            [(3, '616263'), (8, '0405'), (8, '0607'), (10, '')]
+            >>> def opt_error(hexdata,length):
+            ...     try:
+            ...         EDNSOption.parse_options(Buffer(bytes.fromhex(hexdata)),
+            ...                                  length)
+            ...     except DNSError as e:
+            ...         return str(e)
+            ...     return None
+            >>> opt_error("000300",3)
+            'Error unpacking OPT options: incomplete option header [3 trailing byte(s)]'
+            >>> opt_error("00030003616263dead",9)
+            'Error unpacking OPT options: incomplete option header [2 trailing byte(s)]'
+            >>> opt_error("0001000a313233",7)
+            'Error unpacking OPT option code=1: declared length 10 exceeds 3 remaining byte(s)'
+            >>> EDNSOption.parse_options(Buffer(b""),0)
+            []
+        """
+        # Copy exactly the OPT RDATA so the option parser is bounded by
+        # the OPT record's own declared length (the outer buffer has
+        # already advanced past these bytes).
+        option_buffer = Buffer(buffer.get(length))
+        options = []
+        while option_buffer.remaining():
+            if option_buffer.remaining() < 4:
+                raise DNSError(
+                    "Error unpacking OPT options: incomplete option header "
+                    "[%d trailing byte(s)]" % option_buffer.remaining())
+            code,opt_length = option_buffer.unpack("!HH")
+            # unpack() consumed the 4 byte header, so remaining() is the
+            # number of data bytes available for this option
+            if opt_length > option_buffer.remaining():
+                raise DNSError(
+                    "Error unpacking OPT option code=%d: declared length %d "
+                    "exceeds %d remaining byte(s)" % (
+                        code,opt_length,option_buffer.remaining()))
+            options.append(cls(code,option_buffer.get(opt_length)))
+        return options
+
     def pack(self,buffer):
         buffer.pack("!HH",self.code,len(self.data))
         buffer.append(self.data)
@@ -816,13 +879,11 @@ class RR(object):
             rname = buffer.decode_name()
             rtype,rclass,ttl,rdlength = buffer.unpack("!HHIH")
             if rtype == QTYPE.OPT:
-                options = []
-                option_buffer = Buffer(buffer.get(rdlength))
-                while option_buffer.remaining() > 4:
-                    code,length = option_buffer.unpack("!HH")
-                    data = option_buffer.get(length)
-                    options.append(EDNSOption(code,data))
-                rdata = options
+                # Parse the OPT option area strictly within rdlength so
+                # that all (including zero-length/duplicate) options are
+                # retained in wire order and malformed/truncated option
+                # data raises DNSError instead of being silently dropped
+                rdata = EDNSOption.parse_options(buffer,rdlength)
             else:
                 if rdlength:
                     rdata = RDMAP.get(QTYPE.get(rtype),RD).parse(
