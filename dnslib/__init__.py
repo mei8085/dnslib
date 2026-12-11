@@ -407,6 +407,19 @@ Changelog:
  *   0.9.26  2025-03-02  Minor fixes:
                             #72 - Implement matchWildcard (DNSLabel.matchGlob doesn't match expected wildcard DNS record syntax)
                          (Thanks to @gsnedders)
+ *   0.9.27  2026-12-10  Add per-packet name expansion budget:
+                            DNSRecord.parse/DNSBuffer accept a 'name_budget'
+                            argument capping the work spent expanding
+                            (possibly compressed) domain names; the amount
+                            consumed is exposed as 'name_used'. Each physical
+                            label location is charged once so shared suffixes
+                            reached via compression pointers are not charged
+                            again. Exhausting the budget raises a parse error
+                            (DNSError/BufferError) reporting the byte offset at
+                            which expansion failed; invalid compression
+                            pointers continue to be rejected as before and a
+                            budget of None (default) preserves existing
+                            behaviour.
 ```
 
 License:
@@ -430,7 +443,7 @@ Master Repository/Issues:
 
 from dnslib.dns import *
 
-version = "0.9.26"
+version = "0.9.27"
 
 if __name__ == '__main__':
     import doctest,sys,textwrap

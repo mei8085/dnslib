@@ -105,12 +105,21 @@ class DNSRecord(object):
     """
 
     @classmethod
-    def parse(cls,packet):
+    def parse(cls,packet,name_budget=None):
         """
             Parse DNS packet data and return DNSRecord instance
             Recursively parses sections (calling appropriate parse method)
+
+            'name_budget' optionally caps the name expansion work performed
+            while decoding the packet (see DNSBuffer/DNSBuffer.decode_name).
+            When the cap is reached a DNSError is raised reporting the byte
+            offset at which expansion failed. The number of expansion units
+            (wire bytes of expanded labels) actually consumed is available
+            after a successful parse as the 'name_used' attribute on the
+            returned record (and on the underlying DNSBuffer). A budget of
+            None (the default) means unlimited.
         """
-        buffer = DNSBuffer(packet)
+        buffer = DNSBuffer(packet,name_budget=name_budget)
         try:
             header = DNSHeader.parse(buffer)
             questions = []
@@ -125,7 +134,10 @@ class DNSRecord(object):
                 auth.append(RR.parse(buffer))
             for i in range(header.ar):
                 ar.append(RR.parse(buffer))
-            return cls(header,questions,rr,auth=auth,ar=ar)
+            record = cls(header,questions,rr,auth=auth,ar=ar)
+            record.name_budget = name_budget
+            record.name_used = buffer.name_used
+            return record
         except DNSError:
             raise
         except (BufferError,BimapError) as e:
@@ -165,6 +177,9 @@ class DNSRecord(object):
         self.rr = rr or []
         self.auth = auth or []
         self.ar = ar or []
+        # Name expansion budget/usage (populated by parse())
+        self.name_budget = None
+        self.name_used = 0
         # Shortcuts to add a single Question/Answer
         if q:
             self.questions.append(q)

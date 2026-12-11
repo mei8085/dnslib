@@ -249,23 +249,102 @@ class DNSBuffer(Buffer):
     aaa.bbb.ccc.
     >>> print(b.decode_name())
     aaa.bbb.ccc.
+
+    Name expansion can be limited with a per-buffer budget (measured in
+    wire bytes of expanded labels including their length bytes). The amount
+    consumed is tracked in 'name_used' and locations reached again are served
+    from the cache at no further cost:
+
+    >>> b = DNSBuffer()
+    >>> b.encode_name(b'aaa.bbb.ccc.')
+    >>> b.encode_name(b'xxx.bbb.ccc.')
+    >>> b.offset = 0
+    >>> # aaa.bbb.ccc costs 4+4+4 = 12 expansion units
+    >>> b.name_used
+    0
+    >>> print(b.decode_name())
+    aaa.bbb.ccc.
+    >>> b.name_used
+    12
+    >>> # second name reuses the cached bbb.ccc suffix - only 'xxx' is new
+    >>> print(b.decode_name())
+    xxx.bbb.ccc.
+    >>> b.name_used
+    16
+
+    Exhausting the budget raises a BufferError recording the byte offset:
+
+    >>> b = DNSBuffer()
+    >>> b.encode_name(b'aaa.bbb.ccc.')
+    >>> b.offset = 0
+    >>> limited = DNSBuffer(b.data,name_budget=10)
+    >>> limited.decode_name()
+    Traceback (most recent call last):
+        ...
+    dnslib.buffer.BufferError: Name expansion budget exceeded [offset=8,used=8,budget=10,requested=4]
     """
 
-    def __init__(self,data=b''):
+    def __init__(self,data=b'',name_budget=None):
         """
             Add 'names' dict to cache stored labels
+
+            'name_budget' optionally limits the amount of name expansion
+            work performed while decoding this buffer (measured in wire
+            bytes of expanded labels, including their length bytes). When
+            the budget is exhausted decode_name raises a BufferError which
+            records the byte offset at which the limit was hit. The amount
+            consumed so far is available in the 'name_used' attribute. Each
+            physical name location is only ever charged once - locations
+            reached again (directly or via a compression pointer, e.g. a
+            shared suffix) are served from 'name_cache' at no further cost.
+            A name_budget of None (the default) means unlimited.
         """
         super(DNSBuffer,self).__init__(data)
         self.names = {}
+        self.name_budget = name_budget
+        self.name_used = 0
+        self.name_cache = {}
+
+    def _charge_name(self,start,length):
+        """
+            Charge the expansion of a label of 'length' content bytes
+            against the name expansion budget (the length byte itself is
+            counted as well). Raises BufferError at the label's starting
+            offset if the budget would be exceeded.
+        """
+        cost = length + 1
+        if self.name_budget is not None and \
+                self.name_used + cost > self.name_budget:
+            raise BufferError(
+                    "Name expansion budget exceeded [offset=%d,used=%d,"
+                    "budget=%d,requested=%d]" %
+                    (start,self.name_used,self.name_budget,cost))
+        self.name_used += cost
 
     def decode_name(self,last=-1):
         """
             Decode label at current offset in buffer (following pointers
             to cached elements where necessary)
+
+            Name expansion is charged against the per-buffer name budget.
+            Every physical label location walked in this buffer is charged
+            once and memoised in 'name_cache' together with the suffix
+            starting at that location, so any location reached again -
+            directly or via a compression pointer, e.g. a shared suffix -
+            is replayed at no further cost.
         """
-        label = []
+        start = self.offset
+        if start in self.name_cache:
+            # Location already expanded in this packet - replay it without
+            # charging anything (the caller manages the read position).
+            return DNSLabel(self.name_cache[start])
+        # (offset,label) pairs read directly at this level (before any
+        # pointer) and the suffix contributed by a pointer, if any.
+        local = []
+        pointer_suffix = ()
         done = False
         while not done:
+            label_start = self.offset
             (length,) = self.unpack("!B")
             if get_bits(length,6,2) == 3:
                 # Pointer
@@ -281,20 +360,33 @@ class DNSBuffer(Buffer):
                     # Pointer can't point forwards
                     raise BufferError("Invalid pointer in DNSLabel [offset=%d,pointer=%d,length=%d]" %
                             (self.offset,pointer,len(self.data)))
-                label.extend(self.decode_name(save).label)
+                pointer_suffix = tuple(self.decode_name(save).label)
                 self.offset = save
                 done = True
             else:
                 if length > 0:
+                    self._charge_name(label_start,length)
                     l = self.get(length)
                     try:
                         l.decode()
                     except UnicodeDecodeError:
                         raise BufferError("Invalid label <%s>" % l)
-                    label.append(l)
+                    local.append((label_start,l))
                 else:
+                    # Root label - terminates the name, no expansion cost
                     done = True
-        return DNSLabel(label)
+        result = tuple(l for (_,l) in local) + pointer_suffix
+        if local:
+            # Memoise every physical label offset with the suffix starting
+            # at that offset (covers shared suffixes targeted by pointers).
+            for i,(offset,_) in enumerate(local):
+                self.name_cache[offset] = \
+                        tuple(l for (_,l) in local[i:]) + pointer_suffix
+        else:
+            # Name was just a pointer or the root label
+            if start not in self.name_cache:
+                self.name_cache[start] = result
+        return DNSLabel(result)
 
     def encode_name(self,name):
         """
