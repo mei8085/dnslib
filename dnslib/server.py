@@ -144,32 +144,95 @@ class DNSHandler(socketserver.BaseRequestHandler):
     def handle(self):
         if self.server.socket_type == socket.SOCK_STREAM:
             self.protocol = 'tcp'
-            data = self.request.recv(8192)
-            if len(data) < 2:
-                self.server.logger.log_error(self,"Request Truncated")
-                return
-            length = struct.unpack("!H",bytes(data[:2]))[0]
-            while len(data) - 2 < length:
-                new_data = self.request.recv(8192)
-                if not new_data:
-                    break
-                data += new_data
-            data = data[2:]
+            self.handle_tcp()
         else:
             self.protocol = 'udp'
             data,connection = self.request
+            self.handle_udp(data,connection)
 
+    def handle_tcp(self):
+        """
+            Process a TCP connection carrying one or more DNS requests.
+
+            DNS over TCP frames each request with a 2-byte big-endian
+            length prefix.  The byte stream is read through a small
+            staging buffer which is only ever advanced once a complete
+            frame (length prefix plus the declared number of payload
+            bytes) is available.  This means that:
+
+              - reads split at arbitrary boundaries (including the
+                length prefix itself) do not affect frame boundaries;
+              - a frame whose declared length is never fully received
+                (connection closed first) is discarded and never
+                passed to DNSRecord.parse or the resolver;
+              - several complete frames pipelined on one connection are
+                processed one after another, each producing exactly one
+                reply with the matching transaction id;
+              - after a frame is extracted the staging buffer keeps
+                only the unconsumed tail (bytes belonging to the next
+                frame), so answered requests are never accumulated.
+        """
+        staging = b""
+        while True:
+            # Read the 2-byte length prefix (it may arrive split)
+            while len(staging) < 2:
+                chunk = self.request.recv(8192)
+                if not chunk:
+                    # Clean EOF at a frame boundary is the normal end
+                    # of a keep-alive connection; a non-empty staging
+                    # buffer means a partial length prefix was lost.
+                    if staging:
+                        self.server.logger.log_error(
+                            self,"Request Truncated")
+                    return
+                staging += chunk
+
+            length = struct.unpack("!H",staging[:2])[0]
+
+            # Read the complete payload delimited by the length prefix
+            while len(staging) < 2 + length:
+                chunk = self.request.recv(8192)
+                if not chunk:
+                    # Connection ended before the declared frame was
+                    # complete - do not parse/resolve the partial data
+                    self.server.logger.log_error(self,"Request Truncated")
+                    return
+                staging += chunk
+
+            # Extract exactly one complete frame and retain only the
+            # bytes that belong to the following frame(s)
+            data = staging[2:2 + length]
+            staging = staging[2 + length:]
+
+            self.handle_tcp_request(data)
+
+    def handle_tcp_request(self,data):
+        """
+            Resolve a single complete TCP DNS frame (without its 2-byte
+            length prefix) and send the length-prefixed reply.
+        """
         self.server.logger.log_recv(self,data)
 
         try:
             rdata = self.get_reply(data)
             self.server.logger.log_send(self,rdata)
 
-            if self.protocol == 'tcp':
-                rdata = struct.pack("!H",len(rdata)) + rdata
-                self.request.sendall(rdata)
-            else:
-                connection.sendto(rdata,self.client_address)
+            rdata = struct.pack("!H",len(rdata)) + rdata
+            self.request.sendall(rdata)
+
+        except DNSError as e:
+            # A malformed but fully framed request only affects this
+            # frame - keep the connection alive for subsequent queries
+            self.server.logger.log_error(self,e)
+
+    def handle_udp(self,data,connection):
+        self.server.logger.log_recv(self,data)
+
+        try:
+            rdata = self.get_reply(data)
+            self.server.logger.log_send(self,rdata)
+
+            connection.sendto(rdata,self.client_address)
 
         except DNSError as e:
             self.server.logger.log_error(self,e)
